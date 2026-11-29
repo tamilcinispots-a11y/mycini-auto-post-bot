@@ -1,0 +1,632 @@
+import os
+import re
+import json
+import time
+import html
+import logging
+import threading
+from urllib.parse import urlparse
+
+import requests
+import telebot
+from telebot import types
+from flask import Flask, jsonify
+
+# =========================================================
+# My Cini Spot - Preview / Edit / Approve Auto Post Bot
+# =========================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
+log = logging.getLogger("MyCiniSpot")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
+CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
+PORT = int(os.getenv("PORT", "10000"))
+DATA_FILE = "pending_posts.json"
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN is missing")
+if not CHANNEL_ID:
+    raise RuntimeError("CHANNEL_ID is missing")
+if not ADMIN_ID:
+    raise RuntimeError("ADMIN_ID is missing")
+
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+app = Flask(__name__)
+LOCK = threading.RLock()
+
+HOW_TO_URL = "https://t.me/how_to_fast_download"
+WHATSAPP_URL = "https://whatsapp.com/channel/0029VbCN6zUFsn0b2goG6r2C"
+BRAND = "@My_Cine_Spots_1"
+FIXED_URLS = {HOW_TO_URL.rstrip("/").lower(), WHATSAPP_URL.rstrip("/").lower()}
+
+# Pending posts are persisted so a Render restart does not erase drafts.
+PENDING = {}
+USER_DRAFT = {}
+TMDB_CACHE = {}
+
+
+def save_pending():
+    try:
+        tmp = DATA_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(PENDING, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, DATA_FILE)
+    except Exception:
+        log.exception("Could not save pending posts")
+
+
+def load_pending():
+    global PENDING
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            PENDING = data
+    except FileNotFoundError:
+        PENDING = {}
+    except Exception:
+        log.exception("Could not load pending posts")
+        PENDING = {}
+
+
+def esc(value):
+    return html.escape(str(value or ""), quote=False)
+
+
+def valid_http_url(url):
+    try:
+        p = urlparse(url)
+        return p.scheme in ("http", "https") and bool(p.netloc)
+    except Exception:
+        return False
+
+
+def parse_message(text):
+    lines = [x.strip() for x in (text or "").splitlines() if x.strip()]
+    p = {
+        "title": "", "year": "", "audio": "", "quality": "",
+        "links": [], "kind": "movie", "single_file": False,
+        "poster": "", "tmdb_id": None, "tmdb_title": ""
+    }
+
+    for line in lines:
+        low = line.lower()
+        if low.startswith(("🎬 title", "title")):
+            p["title"] = line.split(":", 1)[-1].strip()
+            continue
+        if low.startswith(("📅 year", "year")):
+            p["year"] = line.split(":", 1)[-1].strip()
+            continue
+        if low.startswith(("🔊 audio", "audio")):
+            p["audio"] = line.split(":", 1)[-1].strip()
+            continue
+        if low.startswith(("💿 quality", "quality")):
+            p["quality"] = line.split(":", 1)[-1].strip()
+            continue
+
+        if re.search(r"#webseries|#web_series|web\s*series|#tvseries", low):
+            p["kind"] = "tv"
+        if re.search(r"#single_file|#singlefile", low):
+            p["single_file"] = True
+
+        for raw in re.findall(r"https?://[^\s<>]+", line, flags=re.I):
+            url = raw.rstrip("),].}>\"'")
+            if not valid_http_url(url) or url.rstrip("/").lower() in FIXED_URLS:
+                continue
+            if any(x["url"] == url for x in p["links"]):
+                continue
+            label = line.split(raw, 1)[0].strip()
+            label = label.strip(" -|🔗👇🏽👇🏻")
+            label = re.sub(r"\s+", " ", label).strip()
+            if not label:
+                label = f"Download {len(p['links']) + 1}"
+            p["links"].append({"label": label[:60], "url": url})
+
+    if not p["title"]:
+        for line in lines:
+            if (not re.search(r"https?://", line, re.I)
+                and not line.startswith("#")
+                and not line.startswith("━━━━━━━━")
+                and not line.startswith("🔗")
+                and not line.startswith(("📅", "🔊", "💿"))):
+                p["title"] = line
+                break
+    if not p["title"]:
+        p["title"] = "Untitled"
+
+    if not p["year"]:
+        m = re.search(r"\b(?:19|20)\d{2}\b", p["title"])
+        if m:
+            p["year"] = m.group(0)
+
+    # Episode/season notation is a useful TV-series hint.
+    if re.search(r"\bS\d{1,2}\s*E\d{1,3}\b|\bSeason\s+\d+\b|\bEpisode\s+\d+\b", p["title"], re.I):
+        p["kind"] = "tv"
+
+    # Episode range / single-file marker.
+    if re.search(r"EP\s*\(\s*\d+\s*[-–]\s*\d+", text or "", re.I):
+        p["single_file"] = True
+
+    return p
+
+
+def clean_search_title(title):
+    title = re.sub(r"\s+S\d{1,2}\s*E\d{1,3}.*$", "", title, flags=re.I)
+    title = re.sub(r"\s+Season\s+\d+.*$", "", title, flags=re.I)
+    title = re.sub(r"\s+Episode\s+\d+.*$", "", title, flags=re.I)
+    return title.strip()
+
+
+def tmdb_search(query, kind, page=1):
+    if not TMDB_API_KEY:
+        return [], 0
+    media = "tv" if kind == "tv" else "movie"
+    params = {"api_key": TMDB_API_KEY, "query": query, "page": page}
+    try:
+        r = requests.get(
+            f"https://api.themoviedb.org/3/search/{media}",
+            params=params, timeout=15
+        )
+        r.raise_for_status()
+        data = r.json()
+        results = []
+        for item in data.get("results", []):
+            name = item.get("name") if media == "tv" else item.get("title")
+            date = item.get("first_air_date") if media == "tv" else item.get("release_date")
+            results.append({
+                "id": item.get("id"),
+                "title": name or query,
+                "year": (date or "")[:4],
+                "poster": ("https://image.tmdb.org/t/p/w780" + item["poster_path"])
+                          if item.get("poster_path") else "",
+                "overview": item.get("overview", "")
+            })
+        return results, int(data.get("total_pages", 0))
+    except Exception:
+        log.exception("TMDB search failed")
+        return [], 0
+
+
+def tmdb_detail(tmdb_id, kind):
+    if not TMDB_API_KEY or not tmdb_id:
+        return {}
+    media = "tv" if kind == "tv" else "movie"
+    try:
+        r = requests.get(
+            f"https://api.themoviedb.org/3/{media}/{tmdb_id}",
+            params={"api_key": TMDB_API_KEY}, timeout=15
+        )
+        r.raise_for_status()
+        d = r.json()
+        poster = d.get("poster_path")
+        date = d.get("first_air_date") if media == "tv" else d.get("release_date")
+        return {
+            "poster": "https://image.tmdb.org/t/p/w780" + poster if poster else "",
+            "backdrop": ("https://image.tmdb.org/t/p/w1280" + d["backdrop_path"])
+                         if d.get("backdrop_path") else "",
+            "title": d.get("name") if media == "tv" else d.get("title"),
+            "year": (date or "")[:4]
+        }
+    except Exception:
+        log.exception("TMDB detail failed")
+        return {}
+
+
+def caption(p):
+    title = esc(p.get("title"))
+    year = esc(p.get("year"))
+    audio = esc(p.get("audio"))
+    quality = esc(p.get("quality"))
+
+    lines = [f"🎬 <b>TITLE : {title}</b>"]
+    if year:
+        lines.append(f"📅 <b>YEAR : {year}</b>")
+    if audio:
+        lines.append(f"🔊 <b>AUDIO : {audio}</b>")
+    if quality:
+        lines.append(f"💿 <b>QUALITY : {quality}</b>")
+    lines.append(f"<b>🔥 {esc(BRAND)} 🔥</b>")
+    if p.get("kind") == "tv" or p.get("single_file"):
+        lines.append("<b>#SingleFile</b>")
+    lines.append("<b>#FastDownload ⚡</b>")
+    return "\n".join(lines)
+
+
+def download_keyboard(p):
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for i, item in enumerate(p.get("links", [])):
+        label = (item.get("label") or f"Download {i+1}")[:60]
+        kb.add(types.InlineKeyboardButton(label, url=item["url"]))
+    kb.add(types.InlineKeyboardButton("🎬 HOW TO DOWNLOAD", url=HOW_TO_URL))
+    kb.add(types.InlineKeyboardButton("💗 MORE UPDATES JOIN 💗", url=WHATSAPP_URL))
+    return kb
+
+
+def preview_keyboard(pid):
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.row(
+        types.InlineKeyboardButton("✏️ Edit Details", callback_data=f"edit:{pid}:menu"),
+        types.InlineKeyboardButton("🔗 Edit Buttons", callback_data=f"links:{pid}")
+    )
+    kb.row(
+        types.InlineKeyboardButton("🔎 Search Movie", callback_data=f"search:{pid}:movie:1"),
+        types.InlineKeyboardButton("📺 Search Series", callback_data=f"search:{pid}:tv:1")
+    )
+    kb.row(
+        types.InlineKeyboardButton("🖼 Change Poster", callback_data=f"poster:{pid}"),
+        types.InlineKeyboardButton("👁 Preview Again", callback_data=f"preview:{pid}")
+    )
+    kb.row(
+        types.InlineKeyboardButton("✅ Approve & Publish", callback_data=f"approve:{pid}"),
+        types.InlineKeyboardButton("❌ Cancel", callback_data=f"cancel:{pid}")
+    )
+    return kb
+
+
+def send_preview(chat_id, pid, reply_to=None):
+    p = PENDING.get(pid)
+    if not p:
+        bot.send_message(chat_id, "Draft கிடைக்கவில்லை. மீண்டும் Post அனுப்பவும்.")
+        return
+    text = caption(p)
+    kb = preview_keyboard(pid)
+    poster = p.get("poster", "")
+    try:
+        if poster:
+            bot.send_photo(chat_id, poster, caption=text, reply_markup=kb)
+        else:
+            bot.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
+    except Exception:
+        log.exception("Preview media send failed")
+        bot.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
+
+
+def ask_text(chat_id, prompt):
+    msg = bot.send_message(chat_id, prompt + "\n\n/cancel - Cancel edit")
+    USER_DRAFT[str(chat_id)] = {"waiting": True, "prompt_message": msg.message_id}
+
+
+def edit_menu(pid, chat_id):
+    p = PENDING.get(pid)
+    if not p:
+        return
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    for key, label in [
+        ("title", "🎬 Title"), ("year", "📅 Year"),
+        ("audio", "🔊 Audio"), ("quality", "💿 Quality")
+    ]:
+        kb.add(types.InlineKeyboardButton(label, callback_data=f"set:{pid}:{key}"))
+    kb.add(types.InlineKeyboardButton("⬅️ Back to Preview", callback_data=f"preview:{pid}"))
+    bot.send_message(chat_id, "எதை மாற்ற வேண்டும்?", reply_markup=kb)
+
+
+def links_menu(pid, chat_id):
+    p = PENDING.get(pid)
+    if not p:
+        return
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for i, item in enumerate(p.get("links", [])):
+        label = (item.get("label") or "Download")[:35]
+        kb.add(types.InlineKeyboardButton(f"✏️ {i+1}. {label}", callback_data=f"linkedit:{pid}:{i}"))
+        kb.add(types.InlineKeyboardButton(f"🗑 Delete {i+1}", callback_data=f"linkdel:{pid}:{i}"))
+    kb.add(types.InlineKeyboardButton("➕ Add Download Button", callback_data=f"linkadd:{pid}"))
+    kb.add(types.InlineKeyboardButton("⬅️ Back to Preview", callback_data=f"preview:{pid}"))
+    bot.send_message(chat_id, "Download Buttons Edit:", reply_markup=kb)
+
+
+def publish_to_channel(p):
+    cap = caption(p)
+    kb = download_keyboard(p)
+    poster = p.get("poster", "")
+    if poster:
+        try:
+            bot.send_photo(CHANNEL_ID, poster, caption=cap, reply_markup=kb)
+            return
+        except Exception:
+            log.exception("Poster publish failed; falling back to text")
+    bot.send_message(CHANNEL_ID, cap, reply_markup=kb, disable_web_page_preview=True)
+
+
+def only_admin(call):
+    return bool(call.from_user and call.from_user.id == ADMIN_ID)
+
+
+@bot.message_handler(commands=["start", "help"])
+def start(message):
+    bot.reply_to(
+        message,
+        "🎬 <b>My Cini Spot Preview Bot Ready!</b>\n\n"
+        "Movie / Web Series details + Download links அனுப்புங்கள்.\n"
+        "முதலில் Preview வரும். Edit செய்து சரிபார்த்த பிறகு Approve கொடுக்கலாம்."
+    )
+
+
+@bot.message_handler(commands=["posts"])
+def posts(message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        bot.reply_to(message, "❌ Admin மட்டும்.")
+        return
+    bot.reply_to(message, f"📝 Pending drafts: <b>{len(PENDING)}</b>\nPost அனுப்பினால் Preview வரும்.")
+
+
+@bot.message_handler(commands=["cancel"])
+def cancel_edit(message):
+    USER_DRAFT.pop(str(message.chat.id), None)
+    bot.reply_to(message, "❎ Edit cancelled.")
+
+
+@bot.message_handler(content_types=["text"], func=lambda m: bool(m.text) and not m.text.startswith("/"))
+def receive_post(message):
+    # Any non-bot user can submit a draft; only ADMIN_ID can edit/approve.
+    if not message.from_user or message.from_user.is_bot:
+        return
+    try:
+        # Handle admin edit input BEFORE parsing a new post (edit values may have no URL).
+        state = USER_DRAFT.get(str(message.chat.id))
+        if state and state.get("waiting") and message.from_user.id == ADMIN_ID:
+            pid = state.get("pid")
+            action = state.get("action")
+            if pid in PENDING:
+                value = message.text.strip()
+                if action == "addlink":
+                    parts = value.splitlines()
+                    if len(parts) >= 2 and valid_http_url(parts[-1].strip()):
+                        PENDING[pid]["links"].append({"label": parts[0].strip()[:60], "url": parts[-1].strip()})
+                    else:
+                        bot.reply_to(message, "Format:\nButton Name\nhttps://download-link")
+                        return
+                elif action and action.startswith("editlink:"):
+                    idx = int(action.split(":")[1])
+                    parts = value.splitlines()
+                    if idx < len(PENDING[pid]["links"]):
+                        if len(parts) >= 2 and valid_http_url(parts[-1].strip()):
+                            PENDING[pid]["links"][idx] = {"label": parts[0].strip()[:60], "url": parts[-1].strip()}
+                        else:
+                            bot.reply_to(message, "Format:\nButton Name\nhttps://download-link")
+                            return
+                else:
+                    PENDING[pid][action] = value
+                save_pending()
+                USER_DRAFT.pop(str(message.chat.id), None)
+                bot.reply_to(message, "✅ மாற்றம் சேமிக்கப்பட்டது. Preview-ல் சரிபார்க்கவும்.")
+                send_preview(message.chat.id, pid)
+                return
+
+        p = parse_message(message.text)
+        if not p["links"]:
+            bot.reply_to(message, "❌ Download link கிடைக்கவில்லை. Details + download links அனுப்புங்கள்.")
+            return
+
+        pid = str(int(time.time() * 1000))
+        PENDING[pid] = p
+        PENDING[pid]["submitted_by"] = message.from_user.id
+        PENDING[pid]["submitted_chat"] = message.chat.id
+        PENDING[pid]["created"] = int(time.time())
+        save_pending()
+
+        # Best-effort initial TMDB search to get a poster; user can change it from preview.
+        query = clean_search_title(p["title"])
+        results, _ = tmdb_search(query, p["kind"], 1)
+        if results:
+            PENDING[pid]["poster"] = results[0].get("backdrop") or results[0]["poster"]
+            PENDING[pid]["tmdb_id"] = results[0]["id"]
+            PENDING[pid]["tmdb_title"] = results[0]["title"]
+            if not PENDING[pid].get("year"):
+                PENDING[pid]["year"] = results[0]["year"]
+            save_pending()
+
+        send_preview(message.chat.id, pid)
+        bot.reply_to(message, "👆 Preview வந்துவிட்டது. சரிபார்த்து Edit அல்லது Approve செய்யுங்கள்.")
+    except Exception:
+        log.exception("Receiving post failed")
+        bot.reply_to(message, "❌ Post process செய்ய முடியவில்லை. Log-ஐ சரிபார்க்கவும்.")
+
+
+@bot.callback_query_handler(func=lambda c: True)
+def callbacks(call):
+    if not only_admin(call):
+        bot.answer_callback_query(call.id, "Admin மட்டும் இந்த செயலைச் செய்யலாம்.", show_alert=True)
+        return
+
+    data = call.data or ""
+    try:
+        if data.startswith("preview:"):
+            pid = data.split(":")[1]
+            bot.answer_callback_query(call.id)
+            send_preview(call.message.chat.id, pid)
+            return
+
+        if data.startswith("edit:"):
+            _, pid, _ = data.split(":")
+            bot.answer_callback_query(call.id)
+            edit_menu(pid, call.message.chat.id)
+            return
+
+        if data.startswith("set:"):
+            _, pid, field = data.split(":")
+            prompts = {
+                "title": "புதிய Movie / Series Title அனுப்புங்கள்:",
+                "year": "புதிய Year அனுப்புங்கள்:",
+                "audio": "புதிய Audio விவரம் அனுப்புங்கள்:",
+                "quality": "புதிய Quality விவரம் அனுப்புங்கள்:"
+            }
+            USER_DRAFT[str(call.message.chat.id)] = {
+                "waiting": True, "pid": pid, "action": field
+            }
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, prompts[field] + "\n/cancel - Cancel")
+            return
+
+        if data.startswith("links:"):
+            pid = data.split(":")[1]
+            bot.answer_callback_query(call.id)
+            links_menu(pid, call.message.chat.id)
+            return
+
+        if data.startswith("linkadd:"):
+            pid = data.split(":")[1]
+            USER_DRAFT[str(call.message.chat.id)] = {"waiting": True, "pid": pid, "action": "addlink"}
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, "Button பெயர் + அடுத்த வரியில் URL அனுப்புங்கள்:\n\n445MB\nhttps://example.com/file\n/cancel - Cancel")
+            return
+
+        if data.startswith("linkedit:"):
+            _, pid, idx = data.split(":")
+            USER_DRAFT[str(call.message.chat.id)] = {"waiting": True, "pid": pid, "action": f"editlink:{idx}"}
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, "புதிய Button பெயர் + அடுத்த வரியில் URL அனுப்புங்கள்:\n\n720p\nhttps://example.com/file\n/cancel - Cancel")
+            return
+
+        if data.startswith("linkdel:"):
+            _, pid, idx = data.split(":")
+            idx = int(idx)
+            if pid in PENDING and idx < len(PENDING[pid]["links"]):
+                PENDING[pid]["links"].pop(idx)
+                save_pending()
+            bot.answer_callback_query(call.id, "Download button deleted")
+            links_menu(pid, call.message.chat.id)
+            return
+
+        if data.startswith("search:"):
+            _, pid, kind, page = data.split(":")
+            page = int(page)
+            p = PENDING.get(pid)
+            if not p:
+                bot.answer_callback_query(call.id, "Draft not found", show_alert=True)
+                return
+            query = clean_search_title(p["title"])
+            results, total = tmdb_search(query, kind, page)
+            if not results:
+                bot.answer_callback_query(call.id, "TMDB results கிடைக்கவில்லை. API key சரிபார்க்கவும்.", show_alert=True)
+                return
+            kb = types.InlineKeyboardMarkup(row_width=1)
+            for item in results[:10]:
+                label = f"{item['title']} ({item['year'] or 'Year N/A'})"
+                kb.add(types.InlineKeyboardButton(label[:60], callback_data=f"choose:{pid}:{kind}:{item['id']}"))
+            nav = []
+            if page > 1:
+                nav.append(types.InlineKeyboardButton("⬅️ Previous", callback_data=f"search:{pid}:{kind}:{page-1}"))
+            if page < total:
+                nav.append(types.InlineKeyboardButton("Next ➡️", callback_data=f"search:{pid}:{kind}:{page+1}"))
+            if nav:
+                kb.row(*nav)
+            kb.add(types.InlineKeyboardButton("⬅️ Back to Preview", callback_data=f"preview:{pid}"))
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, f"🔎 <b>{'Movie' if kind == 'movie' else 'Web Series'} Search</b>\nQuery: <b>{esc(query)}</b>\nPage {page}/{max(total,1)}", reply_markup=kb)
+            return
+
+        if data.startswith("choose:"):
+            _, pid, kind, tmdb_id = data.split(":")
+            detail = tmdb_detail(tmdb_id, kind)
+            if pid not in PENDING:
+                bot.answer_callback_query(call.id, "Draft not found", show_alert=True)
+                return
+            if detail:
+                PENDING[pid]["kind"] = kind
+                PENDING[pid]["tmdb_id"] = int(tmdb_id)
+                PENDING[pid]["poster"] = detail.get("backdrop") or detail.get("poster", "")
+                PENDING[pid]["tmdb_title"] = detail.get("title", "")
+                # Keep user's original title if already supplied; use TMDB year only if blank.
+                if not PENDING[pid].get("year"):
+                    PENDING[pid]["year"] = detail.get("year", "")
+                if kind == "tv":
+                    PENDING[pid]["single_file"] = True
+                save_pending()
+            bot.answer_callback_query(call.id, "Poster selected")
+            send_preview(call.message.chat.id, pid)
+            return
+
+        if data.startswith("poster:"):
+            pid = data.split(":")[1]
+            p = PENDING.get(pid)
+            if not p:
+                bot.answer_callback_query(call.id, "Draft not found", show_alert=True)
+                return
+            query = clean_search_title(p["title"])
+            results, total = tmdb_search(query, p["kind"], 1)
+            if not results:
+                bot.answer_callback_query(call.id, "Poster results கிடைக்கவில்லை.", show_alert=True)
+                return
+            kb = types.InlineKeyboardMarkup(row_width=1)
+            for item in results[:10]:
+                kb.add(types.InlineKeyboardButton(
+                    f"{item['title']} ({item['year'] or 'Year N/A'})"[:60],
+                    callback_data=f"choose:{pid}:{p['kind']}:{item['id']}"
+                ))
+            if total > 1:
+                kb.add(types.InlineKeyboardButton("Next ➡️", callback_data=f"search:{pid}:{p['kind']}:2"))
+            kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data=f"preview:{pid}"))
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, "🖼 Poster / Title தேர்வு செய்யுங்கள்:", reply_markup=kb)
+            return
+
+        if data.startswith("approve:"):
+            pid = data.split(":")[1]
+            p = PENDING.get(pid)
+            if not p:
+                bot.answer_callback_query(call.id, "Draft not found", show_alert=True)
+                return
+            if not p.get("links"):
+                bot.answer_callback_query(call.id, "குறைந்தது ஒரு Download Link தேவை.", show_alert=True)
+                return
+            with LOCK:
+                publish_to_channel(p)
+            PENDING.pop(pid, None)
+            save_pending()
+            bot.answer_callback_query(call.id, "Published successfully!")
+            bot.send_message(call.message.chat.id, f"✅ <b>Published!</b>\n🎬 {esc(p['title'])}")
+            return
+
+        if data.startswith("cancel:"):
+            pid = data.split(":")[1]
+            PENDING.pop(pid, None)
+            save_pending()
+            USER_DRAFT.pop(str(call.message.chat.id), None)
+            bot.answer_callback_query(call.id, "Draft cancelled")
+            bot.send_message(call.message.chat.id, "❌ Draft cancelled. Channel-ல் publish செய்யப்படவில்லை.")
+            return
+
+        bot.answer_callback_query(call.id)
+    except Exception:
+        log.exception("Callback failed: %s", data)
+        try:
+            bot.answer_callback_query(call.id, "Error. மீண்டும் முயற்சிக்கவும்.", show_alert=True)
+        except Exception:
+            pass
+
+
+@app.route("/")
+def health():
+    return "My Cini Spot Preview Bot is running", 200
+
+
+@app.route("/health")
+def health_check():
+    return jsonify({
+        "status": "ok",
+        "mode": "preview_approval",
+        "pending": len(PENDING)
+    }), 200
+
+
+def run_bot():
+    while True:
+        try:
+            log.info("Starting Telegram polling...")
+            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
+        except Exception:
+            log.exception("Telegram polling error")
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    load_pending()
+    threading.Thread(target=run_bot, daemon=True).start()
+    log.info("My Cini Spot Preview Bot starting...")
+    app.run(host="0.0.0.0", port=PORT)
