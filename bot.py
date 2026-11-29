@@ -1,11 +1,10 @@
-
 import os
 import re
-import json
 import time
 import logging
 import threading
 from html import escape
+from urllib.parse import urlparse
 
 import requests
 import telebot
@@ -40,68 +39,16 @@ if not ADMIN_ID:
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 app = Flask(__name__)
 
-DATA_FILE = "pending_posts.json"
-
 LOCK = threading.RLock()
-pending = []
-selected_index = 0
-user_states = {}
 
 HOW_TO_URL = "https://t.me/how_to_fast_download"
 WHATSAPP_URL = "https://whatsapp.com/channel/0029VbCN6zUFsn0b2goG6r2C"
 BRAND = "@My_Cine_Spots_1"
 
-
-# ==============================
-# DATA STORAGE
-# ==============================
-
-def load_data():
-    global pending
-
-    try:
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        pending = data if isinstance(data, list) else []
-
-    except (FileNotFoundError, json.JSONDecodeError):
-        pending = []
-
-    log.info("Loaded %s pending posts", len(pending))
-
-
-def save_data():
-    with LOCK:
-        temp_file = DATA_FILE + ".tmp"
-
-        with open(temp_file, "w", encoding="utf-8") as f:
-            json.dump(
-                pending,
-                f,
-                ensure_ascii=False,
-                indent=2
-            )
-
-        os.replace(temp_file, DATA_FILE)
-
-
-# ==============================
-# ADMIN CHECK
-# ==============================
-
-def is_admin(message):
-    return (
-        message.from_user is not None
-        and message.from_user.id == ADMIN_ID
-    )
-
-
-def is_admin_callback(call):
-    return (
-        call.from_user is not None
-        and call.from_user.id == ADMIN_ID
-    )
+FIXED_URLS = {
+    HOW_TO_URL.rstrip("/").lower(),
+    WHATSAPP_URL.rstrip("/").lower()
+}
 
 
 # ==============================
@@ -109,10 +56,11 @@ def is_admin_callback(call):
 # ==============================
 
 def parse_message(text):
+
     lines = [
-        x.strip()
-        for x in (text or "").splitlines()
-        if x.strip()
+        line.strip()
+        for line in (text or "").splitlines()
+        if line.strip()
     ]
 
     title = ""
@@ -127,44 +75,83 @@ def parse_message(text):
 
         if low.startswith(("🎬 title", "title")):
             title = line.split(":", 1)[-1].strip()
+            continue
 
-        elif low.startswith(("📅 year", "year")):
+        if low.startswith(("📅 year", "year")):
             year = line.split(":", 1)[-1].strip()
+            continue
 
-        elif low.startswith(("🔊 audio", "audio")):
+        if low.startswith(("🔊 audio", "audio")):
             audio = line.split(":", 1)[-1].strip()
+            continue
 
-        elif low.startswith(("💿 quality", "quality")):
+        if low.startswith(("💿 quality", "quality")):
             quality = line.split(":", 1)[-1].strip()
+            continue
 
-        else:
-            matches = re.findall(
-                r"https?://[^\s<>]+",
-                line
-            )
+        matches = re.findall(
+            r"https?://[^\s<>]+",
+            line,
+            flags=re.I
+        )
 
-            for url in matches:
-                url = url.rstrip("),].")
+        for raw_url in matches:
 
-                label = line.split(url)[0].strip(" -|")
-                label = re.sub(r"^[#\s]+", "", label)
+            url = raw_url.rstrip("),].}>\"'")
 
-                links.append({
-                    "label": label or f"LINK {len(links) + 1}",
-                    "url": url
-                })
+            if not url:
+                continue
+
+            normalized = url.rstrip("/").lower()
+
+            # Fixed footer links are NOT download links
+            if normalized in FIXED_URLS:
+                continue
+
+            # Validate URL
+            try:
+                parsed = urlparse(url)
+
+                if parsed.scheme not in ("http", "https"):
+                    continue
+
+                if not parsed.netloc:
+                    continue
+
+            except Exception:
+                continue
+
+            if any(item["url"] == url for item in links):
+                continue
+
+            label = line.split(raw_url, 1)[0].strip()
+            label = label.strip(" -|🔗👇🏽👇🏻")
+
+            if not label:
+                label = f"Download {len(links) + 1}"
+
+            label = re.sub(r"\s+", " ", label).strip()
+
+            links.append({
+                "label": label,
+                "url": url
+            })
 
     if not title:
+
         title = next(
             (
-                x for x in lines
-                if not re.search(r"https?://", x)
-                and not x.startswith("#")
+                line for line in lines
+                if not re.search(r"https?://", line, re.I)
+                and not line.startswith("#")
+                and not line.startswith("━━━━━━━━")
+                and not line.startswith("🔗")
             ),
             "Untitled Post"
         )
 
     if not year:
+
         match = re.search(r"\b(?:19|20)\d{2}\b", title)
 
         if match:
@@ -185,11 +172,7 @@ def parse_message(text):
         "audio": audio,
         "quality": quality,
         "links": links,
-        "raw": text or "",
-        "poster": "",
-        "kind": "Movies",
-        "single_file": single_file,
-        "created": int(time.time())
+        "single_file": single_file
     }
 
 
@@ -197,12 +180,10 @@ def parse_message(text):
 # TMDB POSTER SEARCH
 # ==============================
 
-def tmdb_poster(title, year="", kind="Movies"):
+def tmdb_poster(title, year=""):
 
     if not TMDB_API_KEY:
         return ""
-
-    media = "tv" if kind == "Web Series" else "movie"
 
     params = {
         "api_key": TMDB_API_KEY,
@@ -210,15 +191,12 @@ def tmdb_poster(title, year="", kind="Movies"):
     }
 
     if year:
-        params[
-            "first_air_date_year"
-            if media == "tv"
-            else "year"
-        ] = year
+        params["year"] = year
 
     try:
+
         response = requests.get(
-            f"https://api.themoviedb.org/3/search/{media}",
+            "https://api.themoviedb.org/3/search/movie",
             params=params,
             timeout=15
         )
@@ -238,11 +216,10 @@ def tmdb_poster(title, year="", kind="Movies"):
                 + poster_path
             )
 
-        return ""
-
     except Exception:
         log.exception("TMDB poster search failed")
-        return ""
+
+    return ""
 
 
 # ==============================
@@ -252,7 +229,7 @@ def tmdb_poster(title, year="", kind="Movies"):
 def post_caption(p):
 
     parts = [
-        f"🎬 <b>Title :</b> {escape(p.get('title', ''))}"
+        f"🎬 <b>Title :</b> {escape(p['title'])}"
     ]
 
     if p.get("year"):
@@ -270,9 +247,7 @@ def post_caption(p):
             f"💿 <b>Quality :</b> {escape(p['quality'])}"
         )
 
-    parts.append(
-        f"🔥{escape(BRAND)}🔥"
-    )
+    parts.append(f"🔥{escape(BRAND)}🔥")
 
     if p.get("single_file"):
         parts.append("#SingleFile")
@@ -288,25 +263,34 @@ def post_caption(p):
 
 def download_keyboard(p):
 
-    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb = types.InlineKeyboardMarkup(row_width=1)
 
-    links = p.get("links", [])
+    # Only genuine download URLs are added here
+    for item in p.get("links", []):
 
-    for i, item in enumerate(links):
+        url = item.get("url", "").strip()
+        label = item.get("label", "").strip()
 
-        label = item.get("label") or f"LINK {i + 1}"
-        label = re.sub(r"\s+", " ", label).strip()
+        if not url:
+            continue
 
-        if len(label) > 30:
-            label = label[:27] + "..."
+        if url.rstrip("/").lower() in FIXED_URLS:
+            continue
+
+        if not label:
+            label = "Download"
+
+        if len(label) > 60:
+            label = label[:57] + "..."
 
         kb.add(
             types.InlineKeyboardButton(
-                label,
-                url=item["url"]
+                text=label,
+                url=url
             )
         )
 
+    # Permanent buttons
     kb.add(
         types.InlineKeyboardButton(
             "🎬 HOW TO DOWNLOAD",
@@ -325,169 +309,47 @@ def download_keyboard(p):
 
 
 # ==============================
-# POST MANAGER
+# PUBLISH TO CHANNEL
 # ==============================
 
-def manager_text(p, idx):
-
-    return (
-        "🎬 <b>MY CINI SPOT – POST MANAGER</b>\n\n"
-
-        f"<b>{escape(p.get('title', 'Untitled'))}</b>\n"
-
-        f"🔊 {escape(p.get('audio') or 'Audio not specified')}\n"
-
-        f"💿 {escape(p.get('quality') or 'Quality not specified')}\n\n"
-
-        f"📂 Pending: {len(pending)}\n"
-
-        f"🗂️ Selected: {idx + 1}/{max(1, len(pending))}\n\n"
-
-        "Preview / Edit / Approve செய்யவும்."
-    )
-
-
-def manager_keyboard():
-
-    kb = types.InlineKeyboardMarkup(row_width=2)
-
-    kb.row(
-        types.InlineKeyboardButton(
-            "🎬 Movies",
-            callback_data="kind:Movies"
-        ),
-        types.InlineKeyboardButton(
-            "📺 Web Series",
-            callback_data="kind:Web Series"
-        )
-    )
-
-    kb.row(
-        types.InlineKeyboardButton(
-            "⬅️ Previous",
-            callback_data="prev"
-        ),
-        types.InlineKeyboardButton(
-            "Next ➡️",
-            callback_data="next"
-        )
-    )
-
-    kb.add(
-        types.InlineKeyboardButton(
-            "👁️ Preview Post",
-            callback_data="preview"
-        )
-    )
-
-    kb.row(
-        types.InlineKeyboardButton(
-            "✏️ Edit Post",
-            callback_data="edit"
-        ),
-        types.InlineKeyboardButton(
-            "✅ Approve",
-            callback_data="approve"
-        )
-    )
-
-    kb.add(
-        types.InlineKeyboardButton(
-            "❌ Reject Post",
-            callback_data="reject"
-        )
-    )
-
-    kb.add(
-        types.InlineKeyboardButton(
-            "🔄 Refresh",
-            callback_data="refresh"
-        )
-    )
-
-    return kb
-
-
-def send_manager(chat_id, message_id=None):
-
-    global selected_index
-
-    with LOCK:
-
-        if not pending:
-
-            text = (
-                "🎬 <b>MY CINI SPOT – POST MANAGER</b>\n\n"
-                "Pending Posts இல்லை."
-            )
-
-            if message_id:
-                bot.edit_message_text(
-                    text,
-                    chat_id,
-                    message_id,
-                    reply_markup=None
-                )
-            else:
-                bot.send_message(chat_id, text)
-
-            return
-
-        selected_index %= len(pending)
-
-        p = pending[selected_index]
-
-        text = manager_text(p, selected_index)
-        markup = manager_keyboard()
-
-    if message_id:
-
-        bot.edit_message_text(
-            text,
-            chat_id,
-            message_id,
-            reply_markup=markup
-        )
-
-    else:
-
-        bot.send_message(
-            chat_id,
-            text,
-            reply_markup=markup
-        )
-
-
-# ==============================
-# PREVIEW
-# ==============================
-
-def send_preview(chat_id, p):
+def publish_post(p):
 
     caption = post_caption(p)
-    markup = download_keyboard(p)
+    keyboard = download_keyboard(p)
 
-    poster = p.get("poster")
+    poster = tmdb_poster(
+        p["title"],
+        p.get("year", "")
+    )
 
+    # Send poster with caption and buttons
     if poster:
 
         try:
+
             bot.send_photo(
-                chat_id,
+                CHANNEL_ID,
                 poster,
                 caption=caption,
-                reply_markup=markup
+                reply_markup=keyboard
             )
-            return
+
+            return True
 
         except Exception:
-            log.exception("Poster preview failed")
+            log.exception(
+                "Poster sending failed; trying text post"
+            )
 
+    # If poster is unavailable, send text post
     bot.send_message(
-        chat_id,
+        CHANNEL_ID,
         caption,
-        reply_markup=markup
+        reply_markup=keyboard,
+        disable_web_page_preview=True
     )
+
+    return True
 
 
 # ==============================
@@ -497,19 +359,21 @@ def send_preview(chat_id, p):
 @bot.message_handler(commands=["start", "help"])
 def start(message):
 
-    if not is_admin(message):
+    if message.from_user and message.from_user.id == ADMIN_ID:
+
         bot.reply_to(
             message,
-            "இந்த Bot-ன் Manager வசதி Admin-க்கு மட்டும்."
+            "🎬 <b>My Cini Spot Auto Post Bot Ready!</b>\n\n"
+            "Group அல்லது Private Chat-ல் Movie Details + Download Links அனுப்புங்கள்.\n\n"
+            "Post தானாகவே Channel-ல் Publish ஆகும்."
         )
-        return
 
-    bot.reply_to(
-        message,
-        "🎬 <b>MyCini Auto Post Bot Ready!</b>\n\n"
-        "Group அல்லது Private Chat-ல் Movie Details அனுப்பலாம்.\n\n"
-        "/posts - Post Manager திறக்க"
-    )
+    else:
+
+        bot.reply_to(
+            message,
+            "🎬 My Cini Spot Auto Post Bot Ready!"
+        )
 
 
 # ==============================
@@ -519,23 +383,31 @@ def start(message):
 @bot.message_handler(commands=["posts"])
 def posts(message):
 
-    if not is_admin(message):
+    if not message.from_user:
+        return
+
+    if message.from_user.id != ADMIN_ID:
         bot.reply_to(
             message,
-            "❌ Admin மட்டும் Post Manager பயன்படுத்தலாம்."
+            "❌ Admin மட்டும்."
         )
         return
 
-    send_manager(message.chat.id)
+    bot.reply_to(
+        message,
+        "✅ Auto Post Mode ON.\n"
+        "Pending Approval தேவையில்லை.\n"
+        "Post அனுப்பினால் நேரடியாக Channel-ல் Publish ஆகும்."
+    )
 
 
 # ==============================
-# RECEIVE POSTS
-# GROUP + PRIVATE
-# ANY USER
+# AUTO RECEIVE + PUBLISH
+# GROUP AND PRIVATE
 # ==============================
 
 @bot.message_handler(
+    content_types=["text"],
     func=lambda m: (
         m.from_user is not None
         and not m.from_user.is_bot
@@ -546,7 +418,6 @@ def posts(message):
         )
         and bool(m.text)
         and not m.text.startswith("/")
-        and m.from_user.id not in user_states
     )
 )
 def receive_post(message):
@@ -559,287 +430,48 @@ def receive_post(message):
 
             bot.reply_to(
                 message,
-                "❌ Download Link கிடைக்கவில்லை.\n"
-                "Movie Details மற்றும் Download Link சேர்த்து அனுப்புங்கள்."
+                "❌ உண்மையான Download Link கிடைக்கவில்லை.\n"
+                "Movie Details + Download Link அனுப்புங்கள்."
             )
 
             return
 
-        p["source_chat"] = message.chat.id
-        p["source_message"] = message.message_id
-        p["sender_id"] = message.from_user.id
-
-        p["poster"] = tmdb_poster(
+        log.info(
+            "Auto post received: %s | User: %s | Chat: %s",
             p["title"],
-            p["year"],
-            p["kind"]
+            message.from_user.id,
+            message.chat.id
         )
 
         with LOCK:
-
-            pending.append(p)
-            save_data()
+            publish_post(p)
 
         bot.reply_to(
             message,
-            "✅ <b>POST ADDED SUCCESSFULLY!</b>\n\n"
+            "✅ <b>POST PUBLISHED SUCCESSFULLY!</b>\n\n"
             f"🎬 Title: {escape(p['title'])}\n"
-            "📂 Status: Pending Approval\n\n"
-            "Admin /posts மூலம் Preview செய்யலாம்."
+            "📢 உங்கள் Channel-ல் Post செய்யப்பட்டது."
         )
 
         log.info(
-            "New pending post: %s from user %s",
-            p["title"],
-            message.from_user.id
+            "Published successfully: %s",
+            p["title"]
         )
 
     except Exception:
 
-        log.exception("Receive post failed")
-
-        bot.reply_to(
-            message,
-            "❌ Post சேர்க்கும்போது பிழை ஏற்பட்டது."
-        )
-
-
-# ==============================
-# EDIT POST DETAILS
-# ==============================
-
-@bot.message_handler(
-    func=lambda m: (
-        m.from_user is not None
-        and m.from_user.id == ADMIN_ID
-        and m.from_user.id in user_states
-    ),
-    content_types=["text"]
-)
-def edit_details(message):
-
-    state = user_states.pop(
-        message.from_user.id,
-        None
-    )
-
-    if not state or not pending:
-        return
-
-    _, idx = state
-
-    p = parse_message(message.text)
-
-    if not p["links"]:
-
-        bot.reply_to(
-            message,
-            "❌ Download Link அவசியம். மீண்டும் அனுப்புங்கள்."
-        )
-
-        user_states[message.from_user.id] = state
-        return
-
-    with LOCK:
-
-        if idx < len(pending):
-
-            old = pending[idx]
-
-            p["kind"] = old.get("kind", "Movies")
-
-            p["poster"] = tmdb_poster(
-                p["title"],
-                p["year"],
-                p["kind"]
-            )
-
-            pending[idx] = p
-
-            save_data()
-
-    bot.reply_to(
-        message,
-        "✅ Post Details Update செய்யப்பட்டது.\n"
-        "/posts மூலம் Preview பார்க்கவும்."
-    )
-
-
-# ==============================
-# CALLBACK BUTTONS
-# ==============================
-
-@bot.callback_query_handler(func=lambda c: True)
-def callbacks(call):
-
-    global selected_index
-
-    if not is_admin_callback(call):
-
-        bot.answer_callback_query(
-            call.id,
-            "Admin மட்டும் பயன்படுத்தலாம்."
-        )
-
-        return
-
-    data = call.data
-
-    try:
-
-        with LOCK:
-
-            if data == "refresh":
-                pass
-
-            elif data == "prev" and pending:
-
-                selected_index = (
-                    selected_index - 1
-                ) % len(pending)
-
-            elif data == "next" and pending:
-
-                selected_index = (
-                    selected_index + 1
-                ) % len(pending)
-
-            elif data.startswith("kind:") and pending:
-
-                pending[selected_index]["kind"] = (
-                    data.split(":", 1)[1]
-                )
-
-                p = pending[selected_index]
-
-                p["poster"] = tmdb_poster(
-                    p["title"],
-                    p.get("year", ""),
-                    p["kind"]
-                )
-
-                save_data()
-
-            elif data == "preview" and pending:
-
-                p = dict(pending[selected_index])
-
-                bot.answer_callback_query(
-                    call.id,
-                    "Preview அனுப்பப்படுகிறது"
-                )
-
-                send_preview(
-                    call.message.chat.id,
-                    p
-                )
-
-                return
-
-            elif data == "edit" and pending:
-
-                user_states[call.from_user.id] = (
-                    "edit",
-                    selected_index
-                )
-
-                bot.answer_callback_query(
-                    call.id,
-                    "Edit Details அனுப்புங்கள்"
-                )
-
-                bot.send_message(
-                    call.message.chat.id,
-                    "✏️ புதிய முழு Post Details-ஐ ஒரே Message-ஆக அனுப்புங்கள்.\n\n"
-                    "Title, Year, Audio, Quality, Download Link"
-                )
-
-                return
-
-            elif data == "approve" and pending:
-
-                p = dict(pending[selected_index])
-
-                caption = post_caption(p)
-                markup = download_keyboard(p)
-
-                if p.get("poster"):
-
-                    bot.send_photo(
-                        CHANNEL_ID,
-                        p["poster"],
-                        caption=caption,
-                        reply_markup=markup
-                    )
-
-                else:
-
-                    bot.send_message(
-                        CHANNEL_ID,
-                        caption,
-                        reply_markup=markup
-                    )
-
-                pending.pop(selected_index)
-
-                if selected_index >= len(pending):
-                    selected_index = max(
-                        0,
-                        len(pending) - 1
-                    )
-
-                save_data()
-
-                bot.answer_callback_query(
-                    call.id,
-                    "Channel-ல் Post செய்யப்பட்டது ✅"
-                )
-
-            elif data == "reject" and pending:
-
-                pending.pop(selected_index)
-
-                if selected_index >= len(pending):
-                    selected_index = max(
-                        0,
-                        len(pending) - 1
-                    )
-
-                save_data()
-
-                bot.answer_callback_query(
-                    call.id,
-                    "Post Reject செய்யப்பட்டது"
-                )
-
-            else:
-
-                bot.answer_callback_query(
-                    call.id,
-                    "Pending Post இல்லை."
-                )
-
-                return
-
-        send_manager(
-            call.message.chat.id,
-            call.message.message_id
-        )
-
-        bot.answer_callback_query(call.id)
-
-    except Exception:
-
-        log.exception("Callback error")
+        log.exception("Auto publishing failed")
 
         try:
-            bot.answer_callback_query(
-                call.id,
-                "Error ஏற்பட்டது. மீண்டும் முயற்சி செய்யுங்கள்.",
-                show_alert=True
+
+            bot.reply_to(
+                message,
+                "❌ Channel-ல் Post செய்ய முடியவில்லை.\n"
+                "Bot Channel Admin ஆக உள்ளதா, Post Messages permission உள்ளதா என சரிபார்க்கவும்."
             )
+
         except Exception:
-            pass
+            log.exception("Could not send error reply")
 
 
 # ==============================
@@ -849,7 +481,7 @@ def callbacks(call):
 @app.route("/")
 def health():
 
-    return "MyCini Auto Post Bot is running", 200
+    return "My Cini Spot Auto Post Bot is running", 200
 
 
 @app.route("/health")
@@ -857,7 +489,8 @@ def health_check():
 
     return jsonify({
         "status": "ok",
-        "pending": len(pending)
+        "mode": "automatic",
+        "channel": CHANNEL_ID
     }), 200
 
 
@@ -892,14 +525,12 @@ def run_bot():
 
 if __name__ == "__main__":
 
-    load_data()
-
     threading.Thread(
         target=run_bot,
         daemon=True
     ).start()
 
-    log.info("MyCini Auto Post Bot starting...")
+    log.info("My Cini Spot Auto Post Bot starting...")
 
     app.run(
         host="0.0.0.0",
